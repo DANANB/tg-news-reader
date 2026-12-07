@@ -23,6 +23,7 @@ channels:
   - FotrosResistancee
   - Middle_East_Spectator
 max_posts_per_channel: 25
+max_age_hours: 24
 max_chars_per_post: 800
 briefing_word_limit: 75
 deduplicate_stories: true
@@ -57,7 +58,8 @@ The default AI Task prompt aims for 75 words (around 30 seconds), combines repea
 - Home Assistant Cloud exposes your authenticated Home Assistant UI; this app's ingress page can therefore be accessed by authorized HA administrators remotely. **Use MFA and strong passwords; protect backups and remote sessions.** A stolen Telethon session permits account access within Telegram's permissions. Revoke it through Telegram → Settings → Devices if compromised.
 - Other programs on the internal Home Assistant app network could potentially reach the collector port; the additional bearer token limits who can use its API. App network isolation is not a substitute for trusted installed apps.
 - The first run discards history by design. Added channels begin at latest; removed channels cease being monitored. Config changes invalidate any staged, uncommitted batch without advancing checkpoints for retained channels.
-- A news batch contains at most `max_posts_per_channel` posts from each source and a hard maximum of 19,000 input characters; if overflowed, it fails without advancing checkpoints. Posts beyond the batch stay unread, so request another update. The maximum characters of **each** post are trimmed, so long posts are not fully processed.
+- Only posts from the last `max_age_hours` hours (default 24) are read. Unread posts older than that are skipped and marked read when the briefing is committed, so a long break does not leave a backlog of stale news.
+- A news batch contains at most `max_posts_per_channel` posts from each source and a hard maximum of 19,000 input characters; a batch that would exceed the cap is cut there. Posts beyond the batch stay unread, so request another update. The maximum characters of **each** post are trimmed, so long posts are not fully processed.
 - News messages are **untrusted input** sent to OpenAI through your configured AI Task for summarization. The prompt tells the model to ignore instructions within the posts, but no prompt-injection mitigation is absolute.
 - Deleted/edited historical posts are not audited. Telegram public channels can contain unreliable claims and propaganda. A short AI summary cannot verify the claims.
 - Home Assistant may not read the returned briefing aloud if the separate TTS pipeline fails after commit. Use replay in that event.

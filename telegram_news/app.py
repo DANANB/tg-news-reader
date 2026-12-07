@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,6 +31,9 @@ SESSION = str(DATA / 'telegram_session')
 TOTAL_LIMIT = 19000  # hard cap on AI-bound payload (app security invariant)
 CHANNEL_RE = re.compile(r"[A-Za-z0-9_]{5,32}\Z")
 MAX_CHANNELS = 20
+# A staged batch older than this is rebuilt, so a failed or abandoned request
+# never replays stale news later. Discarding it is safe: nothing was committed.
+PENDING_TTL = timedelta(minutes=30)
 
 
 def normalized_channels(raw):
@@ -76,6 +80,15 @@ def load_json(path, default=None):
         return default
     with path.open(encoding='utf-8') as f:
         return json.load(f)
+
+
+def _is_fresh(pending, now):
+    """Batches staged by older versions carry no timestamp and count as stale."""
+    try:
+        prepared = datetime.fromisoformat(pending['prepared_at'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return timedelta(0) <= now - prepared < PENDING_TTL
 
 
 def private_token(path):
@@ -128,6 +141,7 @@ class Collector:
         self.text_limit = max(100, min(2000, int(options.get('max_chars_per_post', 800))))
         self.summary_word_limit = max(30, min(200, int(options.get('briefing_word_limit', 75))))
         self.deduplicate = bool(options.get('deduplicate_stories', True))
+        self.max_age = timedelta(hours=max(1, min(168, int(options.get('max_age_hours', 24)))))
         self.client = None
         self.lock = asyncio.Lock()
         self.phone = None
@@ -187,17 +201,29 @@ class Collector:
                 PENDING.unlink(missing_ok=True)
                 return {'status': 'channels_updated', 'message':
                         f'Channel list updated. {len(additions)} new channel(s) start from their latest post; existing reading positions are retained. Ask again for news.'}
+            now = datetime.now(timezone.utc)
             pending = load_json(PENDING)
             if pending is not None:
-                return {'status': 'ready', **pending}
-            next_ids = dict(base)
+                if _is_fresh(pending, now):
+                    return {'status': 'ready', **pending}
+                PENDING.unlink(missing_ok=True)
+            # Posts older than the lookback window are skipped, so a long gap
+            # between requests reads recent news instead of an old backlog.
+            cutoff = now - self.max_age
+            next_ids = {}
             messages = []
             truncated = False
             for channel in self.channels:
                 entity = await self.client.get_entity(channel)
-                # Oldest-first, so any backlog beyond the limit is left unread.
+                start = int(base[channel])
+                # Newest post published before the cutoff (offset_date is exclusive).
+                before = await self.client.get_messages(entity, limit=1, offset_date=cutoff)
+                if before and int(before[0].id) > start:
+                    start = int(before[0].id)
+                next_ids[channel] = start
+                # Oldest-first within the window, so any backlog beyond the limit is left unread.
                 iterator = self.client.iter_messages(
-                    entity, min_id=int(base[channel]), reverse=True,
+                    entity, min_id=start, reverse=True,
                     limit=self.per_channel_limit + 1)
                 fetched = []
                 async for message in iterator:
@@ -206,7 +232,6 @@ class Collector:
                     truncated = True
                     fetched = fetched[:self.per_channel_limit]
                 for msg in fetched:
-                    next_ids[channel] = max(next_ids[channel], int(msg.id))
                     # Every post advances the checkpoint, including media-only posts.
                     body = (msg.message or '').strip()
                     if not body:
@@ -220,16 +245,21 @@ class Collector:
             messages.sort(key=lambda m: (m['date'], m['channel'], m['id']))
             lines = []
             used = 0
-            # Do not skip later checkpoints because of prompt-size bounds:
-            # return an error, rather than silently discarding unread posts.
+            # Stop at the prompt-size bound instead of failing. Messages are in
+            # date order and each channel's IDs rise with date, so the included
+            # posts are a prefix per channel: checkpoints advance only past posts
+            # that were actually summarized, and the rest stay unread.
             for msg in messages:
                 line = f"[{msg['channel']} #{msg['id']} {msg['date']}] {msg['text']} ({msg['url']})"
+                if used + len(line) + 1 > TOTAL_LIMIT:
+                    truncated = True
+                    break
                 used += len(line) + 1
-                if used > TOTAL_LIMIT:
-                    raise RuntimeError('This batch exceeds the safe AI input limit; lower max_posts_per_channel in app settings.')
                 lines.append(line)
+                next_ids[msg['channel']] = max(next_ids[msg['channel']], msg['id'])
             pending = {'batch_id': str(uuid4()), 'posts_text': '\n'.join(lines),
-                       'post_count': len(messages), 'more_may_remain': truncated,
+                       'post_count': len(lines), 'more_may_remain': truncated,
+                       'prepared_at': now.isoformat(),
                        'next_ids': next_ids,
                        'briefing_word_limit': self.summary_word_limit,
                        'deduplicate_stories': self.deduplicate}

@@ -6,7 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -34,10 +34,10 @@ spec.loader.exec_module(module)
 
 
 class FakeMessage:
-    def __init__(self, msg_id, body):
+    def __init__(self, msg_id, body, age=timedelta(minutes=5)):
         self.id = msg_id
         self.message = body
-        self.date = datetime(2026, 10, 23, tzinfo=timezone.utc)
+        self.date = datetime.now(timezone.utc) - age
 
 
 class FakeClient:
@@ -49,8 +49,10 @@ class FakeClient:
             raise ValueError('Channel inaccessible')
         return name
 
-    async def get_messages(self, entity, limit=1):
-        entries = self.messages[entity]
+    async def get_messages(self, entity, limit=1, offset_date=None):
+        # Newest first; offset_date (exclusive) keeps only older messages.
+        entries = [m for m in self.messages[entity]
+                   if offset_date is None or m.date < offset_date]
         return entries[-limit:][::-1]
 
     async def iter_messages(self, entity, min_id=0, reverse=False, limit=None):
@@ -72,8 +74,9 @@ class TestReader(unittest.IsolatedAsyncioTestCase):
              'max_posts_per_channel': 2, 'max_chars_per_post': 800,
              'briefing_word_limit': 65, 'deduplicate_stories': True}))
         self.collector = module.Collector()
-        self.fake = FakeClient({'FotrosResistancee': [FakeMessage(10, 'initial')],
-                                'Middle_East_Spectator': [FakeMessage(90, 'initial')]})
+        # Message IDs rise with date, as in real channels.
+        self.fake = FakeClient({'FotrosResistancee': [FakeMessage(10, 'initial', timedelta(days=60))],
+                                'Middle_East_Spectator': [FakeMessage(90, 'initial', timedelta(days=60))]})
         self.collector.client = self.fake
         self.collector.authorized = AsyncMock(return_value=True)
 
@@ -114,6 +117,65 @@ class TestReader(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(nxt['status'], 'ready')
         self.assertIn('new', nxt['posts_text'])
         self.assertNotIn('old', nxt['posts_text'])
+
+    async def test_backlog_older_than_window_is_skipped(self):
+        await self.collector.prepare()
+        old = timedelta(days=30)
+        self.fake.messages['FotrosResistancee'] += [
+            FakeMessage(11, 'stale one', old), FakeMessage(12, 'stale two', old),
+            FakeMessage(13, 'stale three', old), FakeMessage(14, 'fresh one')]
+        self.fake.messages['Middle_East_Spectator'] += [FakeMessage(91, 'stale four', old)]
+        batch = await self.collector.prepare()
+        self.assertEqual(batch['status'], 'ready')
+        self.assertEqual(batch['post_count'], 1)
+        self.assertIn('fresh one', batch['posts_text'])
+        self.assertNotIn('stale', batch['posts_text'])
+        self.assertFalse(batch['more_may_remain'])
+        # Skipped posts are marked read on commit, including a channel with no fresh posts.
+        self.assertEqual(batch['next_ids'], {'FotrosResistancee': 14, 'Middle_East_Spectator': 91})
+        await self.collector.commit(batch['batch_id'], 'Fresh briefing')
+        self.assertEqual((await self.collector.prepare())['status'], 'no_new')
+
+    async def test_window_is_configurable(self):
+        await self.collector.prepare()
+        self.collector.max_age = timedelta(hours=72)
+        self.fake.messages['FotrosResistancee'] += [
+            FakeMessage(11, 'four days old', timedelta(days=4)),
+            FakeMessage(12, 'two days old', timedelta(days=2))]
+        batch = await self.collector.prepare()
+        self.assertIn('two days old', batch['posts_text'])
+        self.assertNotIn('four days old', batch['posts_text'])
+
+    async def test_stale_pending_batch_is_rebuilt(self):
+        await self.collector.prepare()
+        self.fake.messages['FotrosResistancee'].append(FakeMessage(11, 'current'))
+        module.atomic_json(module.PENDING, {'batch_id': 'old', 'posts_text': 'ancient',
+                                            'post_count': 1, 'more_may_remain': False,
+                                            'next_ids': {'FotrosResistancee': 999,
+                                                         'Middle_East_Spectator': 999}})
+        batch = await self.collector.prepare()
+        self.assertNotEqual(batch['batch_id'], 'old')
+        self.assertIn('current', batch['posts_text'])
+        # A freshly staged batch is still reused on retry.
+        self.assertEqual((await self.collector.prepare())['batch_id'], batch['batch_id'])
+
+    async def test_size_cap_keeps_overflow_unread_instead_of_failing(self):
+        await self.collector.prepare()
+        self.collector.per_channel_limit = 10
+        self.fake.messages['FotrosResistancee'] += [FakeMessage(i, 'x' * 700) for i in range(11, 16)]
+        original = module.TOTAL_LIMIT
+        module.TOTAL_LIMIT = 2000
+        try:
+            batch = await self.collector.prepare()
+        finally:
+            module.TOTAL_LIMIT = original
+        self.assertEqual(batch['status'], 'ready')
+        self.assertTrue(batch['more_may_remain'])
+        self.assertEqual(batch['post_count'], 2)
+        self.assertEqual(batch['next_ids']['FotrosResistancee'], 12)
+        await self.collector.commit(batch['batch_id'], 'Partial briefing')
+        nxt = await self.collector.prepare()
+        self.assertEqual(nxt['next_ids']['FotrosResistancee'], 15)
 
     async def test_invalid_urls_rejected(self):
         for value in (['https://evil.example/a'], ['https://t.me/s/a/9'], ['http://t.me/mynews'], [123], ['..'], [''], ['valid_name', '  https://other.site/a']):

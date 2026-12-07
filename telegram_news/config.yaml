@@ -1,5 +1,5 @@
 name: Telegram Channel Briefings
-version: "1.1.1"
+version: "1.2.0"
 slug: telegram_news
 description: Secure, configurable Telegram channel reader for Home Assistant Assist
 arch:
@@ -21,6 +21,7 @@ options:
   api_hash: ""
   channels: []
   max_posts_per_channel: 25
+  max_age_hours: 24
   max_chars_per_post: 800
   briefing_word_limit: 75
   deduplicate_stories: true
@@ -30,6 +31,7 @@ schema:
   channels:
     - str
   max_posts_per_channel: "int(1,100)"
+  max_age_hours: "int(1,168)"
   max_chars_per_post: "int(100,2000)"
   briefing_word_limit: "int(30,200)"
   deduplicate_stories: bool

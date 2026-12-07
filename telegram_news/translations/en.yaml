@@ -11,6 +11,9 @@ configuration:
   max_posts_per_channel:
     name: Max posts per channel per request
     description: Older posts remain unread if the backlog exceeds this limit.
+  max_age_hours:
+    name: Lookback window (hours)
+    description: Only posts from this many recent hours are read. Older unread posts are skipped, so a long gap between requests gives current news instead of an old backlog.
   max_chars_per_post:
     name: Maximum characters per post
     description: Longer post text is truncated before being sent for summarization.
